@@ -55,6 +55,16 @@ const constants = require('./../../Common/sources/constants');
 const commonDefines = require('./../../Common/sources/commondefines');
 const storage = require('./../../Common/sources/storage/storage-base');
 const formatChecker = require('./../../Common/sources/formatchecker');
+const {createDeckWiseArchive} = require('./deckwiseArchive');
+const archiveDeckWiseSave = createDeckWiseArchive(process.env.DECKWISE_DOCS_ACCESS_URL, process.env.DECKWISE_DOCS_ACCESS_SECRET);
+
+async function sendSaveCallback(ctx, uri, output, checkAuthorization, savePath) {
+  if (archiveDeckWiseSave && output.getExtName() === 'pptx') {
+    const archive = await archiveDeckWiseSave(uri, output.getStatus(), output.getKey(), () => storage.createReadStream(ctx, savePath));
+    if (archive) Object.assign(output, archive);
+  }
+  return docsCoServer.sendServerRequest(ctx, uri, output, checkAuthorization);
+}
 const statsDClient = require('./../../Common/sources/statsdclient');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
@@ -1362,7 +1372,7 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted) {
                   replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
                 }
               } else {
-                replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
+                replyStr = yield sendSaveCallback(ctx, uri, outputSfc, checkAndFixAuthorizationLength, savePathDoc);
               }
               const replyData = docsCoServer.parseReplyData(ctx, replyStr);
               isSfcmSuccess = replyData && commonDefines.c_oAscServerCommandErrors.NoError == replyData.error;
@@ -1401,7 +1411,7 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted) {
                   replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
                 }
               } else {
-                replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
+                replyStr = yield sendSaveCallback(ctx, uri, outputSfc, checkAndFixAuthorizationLength, savePathDoc);
               }
             } catch (err) {
               ctx.logger.error('sendServerRequest error: url = %s;data = %j %s', uri, outputSfc, err.stack);
