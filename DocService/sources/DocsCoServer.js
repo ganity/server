@@ -1104,7 +1104,8 @@ async function applyForceSaveCache(
   opt_formdata,
   opt_userId,
   opt_userIndex,
-  opt_prevTime
+  opt_prevTime,
+  opt_snapshotRequestId
 ) {
   const res = {ok: false, notModified: false, inProgress: false, startedForceSave: null};
   if (!forceSave) {
@@ -1112,8 +1113,11 @@ async function applyForceSaveCache(
     return res;
   }
   const forceSaveCache = await checkForceSaveCache(ctx, forceSave.convertInfo);
+  if (opt_snapshotRequestId && forceSave.started && !forceSave.ended) {
+    return res;
+  }
   if (forceSaveCache.hasCache || forceSave.ended) {
-    if (commonDefines.c_oAscForceSaveTypes.Form === type || commonDefines.c_oAscForceSaveTypes.Internal === type || !forceSave.ended) {
+    if (opt_snapshotRequestId || commonDefines.c_oAscForceSaveTypes.Form === type || commonDefines.c_oAscForceSaveTypes.Internal === type || !forceSave.ended) {
       //c_oAscForceSaveTypes.Form has uniqueue options {'documentLayout': {'isPrint': true}}; dont use it for other types
       const forceSaveCached = forceSaveCache.cmd?.getForceSave()?.getType();
       const cacheHasSameOptions =
@@ -1125,6 +1129,9 @@ async function applyForceSaveCache(
           res.notModified = true;
         } else {
           const cmd = forceSaveCache.cmd;
+          if (opt_snapshotRequestId) {
+            cmd.setUserData(opt_snapshotRequestId);
+          }
           cmd.setUserConnectionDocId(opt_userConnectionDocId);
           cmd.setUserConnectionId(opt_userConnectionId);
           cmd.setResponseKey(opt_responseKey);
@@ -1189,7 +1196,8 @@ async function startForceSave(
   opt_initShardKey,
   opt_jsonParams,
   opt_changeInfo,
-  opt_prevTime
+  opt_prevTime,
+  opt_snapshot
 ) {
   const tenForceSaveUsingButtonWithoutChanges = ctx.getCfg(
     'services.CoAuthoring.server.forceSaveUsingButtonWithoutChanges',
@@ -1214,7 +1222,7 @@ async function startForceSave(
         opt_conn &&
         (commonDefines.c_oAscForceSaveTypes.Form === type ||
           (commonDefines.c_oAscForceSaveTypes.Button === type && tenForceSaveUsingButtonWithoutChanges));
-      const startWithoutChanges = !forceSave && (forceSaveWithConnection || opt_changeInfo);
+      const startWithoutChanges = !forceSave && (forceSaveWithConnection || opt_changeInfo || opt_snapshot);
       if (startWithoutChanges) {
         //stub to send forms without changes
         const newChangesLastDate = new Date();
@@ -1224,7 +1232,18 @@ async function startForceSave(
         if (opt_conn) {
           changeInfo = getExternalChangeInfo(opt_conn.user, newChangesLastTime, opt_conn.lang);
         }
-        await editorData.setForceSave(ctx, docId, newChangesLastTime, 0, baseUrl, changeInfo, null);
+        if (opt_snapshot && !changeInfo) {
+          // No force-save record can also occur after a Docs process restart.
+          // Use the saved change index so a snapshot still includes committed edits.
+          const user = hvals.map(value => JSON.parse(value)).find(value => !value.view && !value.isCloseCoAuthoring);
+          if (!user?.id || !user?.idOriginal) {
+            res.code = commonDefines.c_oAscServerCommandErrors.UnknownError;
+            return res;
+          }
+          changeInfo = getExternalChangeInfo(user, newChangesLastTime, 'en');
+        }
+        const index = opt_snapshot ? await co(getChangesIndex(ctx, docId)) : 0;
+        await editorData.setForceSave(ctx, docId, newChangesLastTime, index, baseUrl, changeInfo, null);
         forceSave = await editorData.getForceSave(ctx, docId);
       }
       const applyCacheRes = await applyForceSaveCache(
@@ -1238,7 +1257,8 @@ async function startForceSave(
         opt_formdata,
         opt_userId,
         opt_userIndex,
-        opt_prevTime
+        opt_prevTime,
+        opt_snapshot ? opt_userdata : undefined
       );
       startedForceSave = applyCacheRes.startedForceSave;
       if (applyCacheRes.notModified) {
@@ -1410,6 +1430,18 @@ async function startWopiRPC(ctx, docId, userId, userIdOriginal, data) {
 }
 function* startRPC(ctx, conn, responseKey, data) {
   const docId = conn.docId;
+  if (data.type === 'deckwiseTeachingRead') {
+    let result = {code: 46606, message: 'ONLINE_TEACHING_UNAVAILABLE'};
+    if (deckwiseEditorAccess && conn.user && isManagedClientUserId(conn.user.idOriginal) && conn.editorType === EditorTypes.presentation) {
+      try {
+        result = yield deckwiseEditorAccess.teaching(docId, conn.user.idOriginal, data.assetId);
+      } catch {
+        // Keep the unavailable result so the client can retry.
+      }
+    }
+    sendDataRpc(ctx, conn, responseKey, result);
+    return;
+  }
   if (data.type === 'deckwiseTeachingTts') {
     let result = {code: 46000, message: 'ONLINE_TTS_UNAVAILABLE'};
     if (deckwiseEditorAccess && conn.user && !conn.user.view && conn.editorType === EditorTypes.presentation) {
@@ -3898,12 +3930,11 @@ exports.install = function (server, app, callbackFunction) {
           userId
         );
       }
-      // Automatically remove the lock ourselves and send the index to save
-      conn.deckwiseTeachingSave = undefined;
-      yield* unSaveLock(ctx, conn, changesIndex, newChangesLastTime, puckerIndex, teachingSave?.id);
-      //last save
+      // Publish the force-save checkpoint before releasing the save lock.
       const changeInfo = getExternalChangeInfo(conn.user, newChangesLastTime, conn.lang);
       yield resetForceSaveAfterChanges(ctx, docId, newChangesLastTime, puckerIndex, utils.getBaseUrlByConnection(ctx, conn), changeInfo);
+      conn.deckwiseTeachingSave = undefined;
+      yield* unSaveLock(ctx, conn, changesIndex, newChangesLastTime, puckerIndex, teachingSave?.id);
     } else {
       let changesToSend = arrNewDocumentChanges;
       if (changesToSend.length > tenPubSubMaxChanges) {
@@ -4886,7 +4917,7 @@ async function proxyCommand(ctx, req, params) {
  * @param output{{ key: string, error: number, version: undefined | string, users: [string]}}} Mutable. Response body.
  * @returns undefined.
  */
-function* commandHandle(ctx, params, req, output) {
+function* commandHandle(ctx, params, req, output, signed) {
   const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
 
   const docId = params.key;
@@ -4929,20 +4960,23 @@ function* commandHandle(ctx, params, req, output) {
       break;
     }
     case 'forcesave': {
-      const forceSaveRes = yield startForceSave(
-        ctx,
-        docId,
-        commonDefines.c_oAscForceSaveTypes.Command,
-        params.userdata,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        utils.getBaseUrlByRequest(ctx, req)
-      );
-      output.error = forceSaveRes.code;
+      const snapshot = signed && deckwiseEditorAccess && params.deckwiseSnapshot === true &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(params.userdata);
+      const lock = snapshot ? 'deckwise-snapshot-' + params.userdata : null;
+      if (lock && !(yield editorData.lockSave(ctx, docId, lock, ctx.getCfg('services.CoAuthoring.expire.saveLock', cfgExpSaveLock)))) {
+        output.error = commonDefines.c_oAscServerCommandErrors.UnknownError;
+        break;
+      }
+      try {
+        const forceSaveRes = yield startForceSave(
+          ctx, docId, commonDefines.c_oAscForceSaveTypes.Command, params.userdata,
+          undefined, undefined, undefined, undefined, undefined, undefined, utils.getBaseUrlByRequest(ctx, req),
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, snapshot
+        );
+        output.error = forceSaveRes.code;
+      } finally {
+        if (lock) yield editorData.unlockSave(ctx, docId, lock);
+      }
       break;
     }
     case 'meta': {
@@ -5035,7 +5069,7 @@ exports.commandFromServer = function (req, res) {
           postRes = yield proxyCommand(ctx, req, params);
         } else {
           ctx.logger.debug('commandFromServer: c = %s', params.c);
-          yield* commandHandle(ctx, params, req, output);
+          yield* commandHandle(ctx, params, req, output, authRes.isDecoded);
         }
       }
     } catch (err) {

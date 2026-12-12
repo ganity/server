@@ -43,6 +43,23 @@ function createEditorAccess(endpoint, secret, request = fetch) {
     }
     return 'unavailable';
   };
+  check.teaching = async (documentKey, docsUserId, assetId) => {
+    if (assetId !== undefined && (typeof assetId !== 'string' || !/^[a-f0-9-]{36}$/u.test(assetId)))
+      return {code: 46600, message: 'TEACHING_INVALID_REQUEST'};
+    const target = new URL('editor-teaching', url);
+    target.search = new URLSearchParams({documentKey, docsUserId, ...(assetId === undefined ? {} : {assetId})});
+    const response = await request(target, {
+      method: 'POST',
+      headers: {'X-DeckWise-Docs-Access': secret},
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return {code: 46606, message: 'ONLINE_TEACHING_UNAVAILABLE'};
+    }
+    return response.json();
+  };
   check.tts = async (documentKey, docsUserId, command) => {
     if (!command || !['models', 'quote', 'submit'].includes(command.operation))
       return {code: 46001, message: 'INVALID_REQUEST'};
