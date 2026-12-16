@@ -1,7 +1,9 @@
 'use strict';
 
-const {describe, it, expect} = require('@jest/globals');
-const {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage} = require('../../DocService/sources/deckwiseEditorAccess');
+const {describe, it, expect, jest: jestApi, afterEach} = require('@jest/globals');
+const {
+  createEditorAccess, editorAccessDisconnectReason, guardedMessages, isManagedClientUserId, isWriteMessage, startEditorAccessTimer
+} = require('../../DocService/sources/deckwiseEditorAccess');
 
 describe('DeckWise registered editor access', () => {
   const secret = 'a-local-test-secret-with-more-than-thirty-two-bytes';
@@ -35,6 +37,52 @@ describe('DeckWise registered editor access', () => {
     expect(calls[0].options.headers['X-DeckWise-Docs-Access']).toBe(secret);
     expect(calls[0].options.redirect).toBe('error');
   });
+
+  afterEach(() => {
+    jestApi.restoreAllMocks();
+    jestApi.useRealTimers();
+  });
+
+  it('gives the access request 30 seconds and treats a timeout as unavailable', async () => {
+    const timeout = jestApi.spyOn(AbortSignal, 'timeout');
+    const check = createEditorAccess('https://platform.example/editor-access', secret, async () => {
+      throw new Error('timeout');
+    });
+    expect(await check(...identity)).toBe('unavailable');
+    expect(timeout).toHaveBeenCalledWith(30_000);
+  });
+
+  function watch(statuses) {
+    jestApi.useFakeTimers();
+    const request = jestApi.fn(async () => ({status: statuses.shift()}));
+    const check = createEditorAccess('https://platform.example/editor-access', secret, request);
+    const conn = {connected: true, docId: identity[0], user: {idOriginal: identity[1], view: false}};
+    const close = jestApi.fn();
+    startEditorAccessTimer(conn, check, close);
+    return {request, close};
+  }
+
+  it('checks once a minute and allows three consecutive outages per successful check', async () => {
+    const {request, close} = watch([503, 502, 401, 204, 503, 503, 503, 503]);
+    await jestApi.advanceTimersByTimeAsync(59_999);
+    expect(request).not.toHaveBeenCalled();
+    await jestApi.advanceTimersByTimeAsync(1);
+    expect(request).toHaveBeenCalledTimes(1);
+    await jestApi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(close).not.toHaveBeenCalled();
+    await jestApi.advanceTimersByTimeAsync(60_000);
+    expect(close).toHaveBeenCalledWith('unavailable');
+    expect(editorAccessDisconnectReason('unavailable').code).toBe(4012);
+  });
+
+  it.each([[403, 'denied', 4004], [410, 'closed', 4003]])(
+    'closes immediately on HTTP %i with the correct editor warning', async (status, access, code) => {
+      const {close} = watch([status]);
+      await jestApi.advanceTimersByTimeAsync(60_000);
+      expect(close).toHaveBeenCalledWith(access);
+      expect(editorAccessDisconnectReason(access).code).toBe(code);
+    }
+  );
 
   it('keeps every protocol path that can expose or change a document behind admission', () => {
     for (const type of ['openDocument', 'getLock', 'isSaveLock', 'saveChanges', 'unLockDocument', 'unSaveLock', 'forceSaveStart', 'rpc']) {

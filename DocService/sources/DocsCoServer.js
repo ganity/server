@@ -107,7 +107,9 @@ const memoryGuard = require('./../../Common/sources/runtime/memoryGuard');
 const {notificationTypes, ...notificationService} = require('../../Common/sources/notificationService');
 const aiProxyHandler = require('./ai/aiProxyHandler');
 const jwtService = require('./jwtService');
-const {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage} = require('./deckwiseEditorAccess');
+const {
+  createEditorAccess, editorAccessDisconnectReason, guardedMessages, isManagedClientUserId, isWriteMessage, startEditorAccessTimer
+} = require('./deckwiseEditorAccess');
 const deckwiseEditorAccess = createEditorAccess(process.env.DECKWISE_DOCS_ACCESS_URL, process.env.DECKWISE_DOCS_ACCESS_SECRET);
 const {signToken, checkJwt, checkJwtForConnection, checkJwtHeader} = jwtService;
 
@@ -1691,7 +1693,8 @@ function dropUserFromDocument(ctx, docId, users, description) {
 function closeDeckwiseConnection(ctx, conn, access) {
   if (!conn.connected) return;
   if (access === 'unavailable') ctx.logger.warn('DeckWise editor access check unavailable');
-  sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
+  const {code, description} = editorAccessDisconnectReason(access);
+  sendDataDisconnectReason(ctx, conn, code, description);
   conn.disconnect(true);
 }
 function getLocalConnectionCount(ctx, docId) {
@@ -2120,6 +2123,10 @@ exports.install = function (server, app, callbackFunction) {
                   yield* auth(ctx, conn, data);
                 } catch (err) {
                   ctx.logger.error('auth error: %s', err.stack);
+                  if (deckwiseEditorAccess) {
+                    closeDeckwiseConnection(ctx, conn);
+                    return;
+                  }
                   sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
                   conn.disconnect(true);
                   return;
@@ -3064,6 +3071,10 @@ exports.install = function (server, app, callbackFunction) {
           }
           if (!fillDataFromJwtRes || (deckwiseEditorAccess && (decoded.document.key !== data.docid || decoded.editorConfig.user.id !== data.user.id))) {
             ctx.logger.warn('fillDataFromJwt return false');
+            if (deckwiseEditorAccess) {
+              closeDeckwiseConnection(ctx, conn);
+              return;
+            }
             sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
             conn.disconnect(true);
             return;
@@ -3204,19 +3215,7 @@ exports.install = function (server, app, callbackFunction) {
         view: !isEditMode(data.permissions, data.mode)
       };
       if (deckwiseEditorAccess && !conn.deckwiseAccessTimer) {
-        let checking = false;
-        conn.deckwiseAccessTimer = setInterval(async () => {
-          if (!conn.connected || checking) return;
-          checking = true;
-          try {
-            const access = await deckwiseEditorAccess(conn.docId, conn.user.idOriginal, !conn.user.view);
-            if (access !== 'allowed') {
-              closeDeckwiseConnection(ctx, conn, access);
-            }
-          } finally {
-            checking = false;
-          }
-        }, 5000);
+        conn.deckwiseAccessTimer = startEditorAccessTimer(conn, deckwiseEditorAccess, access => closeDeckwiseConnection(ctx, conn, access));
       }
       if (conn.user.view && utils.isLiveViewerSupport(licenseInfo)) {
         conn.coEditingMode = data.coEditingMode;

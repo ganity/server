@@ -1,5 +1,6 @@
 'use strict';
 
+const constants = require('../../Common/sources/constants');
 const writeMessages = new Set(['getLock', 'isSaveLock', 'saveChanges', 'unLockDocument', 'unSaveLock', 'forceSaveStart']);
 const writeRpcMessages = new Set(['sendForm', 'saveRelativeFromChanges', 'wopi_RenameFile', 'wopi_RefreshFile', 'deckwiseTeachingTts']);
 const guardedMessages = new Set([...writeMessages, 'openDocument', 'rpc']);
@@ -13,6 +14,32 @@ function isWriteMessage(data, user) {
 
 function isManagedClientUserId(userId) {
   return managedClientId.test(userId || '');
+}
+
+function editorAccessDisconnectReason(access) {
+  if (access === 'denied') return {code: constants.ACCESS_DENIED_CODE, description: constants.ACCESS_DENIED_REASON};
+  if (access === 'closed') return {code: constants.SESSION_ABSOLUTE_CODE, description: constants.SESSION_ABSOLUTE_REASON};
+  return {code: constants.RECONNECT_FAILED_CODE, description: constants.RECONNECT_FAILED};
+}
+
+// Only background checks have a grace period. Opening and editing still require a positive decision.
+function startEditorAccessTimer(conn, check, close) {
+  let checking = false;
+  let failures = 0;
+  return setInterval(async () => {
+    if (!conn.connected || checking) return;
+    checking = true;
+    try {
+      const access = await check(conn.docId, conn.user.idOriginal, !conn.user.view);
+      if (access === 'allowed') {
+        failures = 0;
+      } else if (access !== 'unavailable' || ++failures > 3) {
+        close(access);
+      }
+    } finally {
+      checking = false;
+    }
+  }, 60_000);
 }
 
 function createEditorAccess(endpoint, secret, request = fetch) {
@@ -33,11 +60,12 @@ function createEditorAccess(endpoint, secret, request = fetch) {
         method: 'POST',
         headers: {'X-DeckWise-Docs-Access': secret},
         redirect: 'error',
-        signal: AbortSignal.timeout(2000)
+        signal: AbortSignal.timeout(30_000)
       });
       try { await response.body?.cancel(); } catch { /* The access decision depends on the response status only. */ }
       if (response.status === 204) return 'allowed';
       if (response.status === 403) return 'denied';
+      if (response.status === 410) return 'closed';
     } catch {
       // The caller distinguishes a revoked mount from an unavailable Platform.
     }
@@ -86,4 +114,4 @@ function createEditorAccess(endpoint, secret, request = fetch) {
   return check;
 }
 
-module.exports = {createEditorAccess, guardedMessages, isManagedClientUserId, isWriteMessage};
+module.exports = {createEditorAccess, editorAccessDisconnectReason, guardedMessages, isManagedClientUserId, isWriteMessage, startEditorAccessTimer};
